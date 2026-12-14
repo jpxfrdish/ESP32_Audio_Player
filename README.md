@@ -1,4 +1,5 @@
-[README_ESP32_Audio_Player.md](https://github.com/user-attachments/files/36305847/README_ESP32_Audio_Player.md)[Uploading README_ESP32_A# ESP32-S3 Flash-Based WAV Audio Player
+[README_ESP32_Audio_Player.md](https://github.com/user-attachments/files/36306873/README_ESP32_Audio_Player.2.md)
+# ESP32-S3 Flash-Based WAV Audio Player
 
 A standalone digital audio player built with the **ESP32-S3**, **ESP-IDF v6.1**, and **FreeRTOS**. It plays WAV audio files stored in the board's internal flash memory—no SD card, computer, or network connection is required during playback.
 
@@ -70,6 +71,9 @@ The storage approach changed during development. Embedded audio binaries and an 
 - **Play/Pause:** Starts, pauses, or resumes playback.
 - **Next:** Skips to the next track.
 - **Back:** Returns to the previous track when pressed within the first 3 seconds; otherwise, restarts the current track.
+- **Volume Up / Volume Down:** Adjusts software volume across 11 levels, from 0 (silent) to 10 (full volume).
+- **Mute:** Toggles mute on and off without stopping playback.
+- Pressing either volume button automatically unmutes the player.
 - Automatically advances to the next track when the current track finishes.
 - Loops back to the first track after the last track.
 
@@ -80,6 +84,7 @@ The SSD1306 OLED displays:
 - Total track duration.
 - Playback progress bar.
 - Sample rate.
+- Current volume level (`VOL 0` to `VOL 10`) or `MUTE` status.
 - `PLAYING` or `PAUSED` status.
 
 ### Error Handling
@@ -129,7 +134,7 @@ flowchart TB
     FS["FATFS / VFS<br/>/audio (read-only)"]
     I2S["I2S0 + DMA"]
     OLED["SSD1306 OLED<br/>128 × 64"]
-    BTN["3 Push Buttons"]
+    BTN["6 Push Buttons"]
     AMP["MAX98357A<br/>I2S Class-D Amplifier"]
     SPK["Speaker"]
 
@@ -168,7 +173,7 @@ flowchart TB
 | MAX98357A breakout | I2S DAC and 3 W Class-D mono amplifier | 1 |
 | Speaker | 4 Ω or 8 Ω, rated at no more than 3 W | 1 |
 | SSD1306 OLED | 0.96-inch, 128×64, I2C, address `0x3C` | 1 |
-| Tactile push buttons | Momentary, normally open | 3 |
+| Tactile push buttons | Momentary, normally open | 6 |
 | Breadboard and jumper wires | Circuit connections | As needed |
 | USB-C cable | Power, flashing, and serial monitoring | 1 |
 
@@ -192,7 +197,7 @@ flowchart TB
 | OLED VCC | 3.3V | Board 3.3V supply |
 | Ground | GND | Common ground |
 
-The buttons use the ESP32-S3's internal pull-up configuration. Pressing a button connects its GPIO pin to GND.
+The six buttons use the ESP32-S3's internal pull-up configuration. Pressing a button connects its GPIO pin to GND. Button inputs are active-low and software-debounced.
 
 ### GPIO Pins Avoided
 
@@ -510,7 +515,7 @@ The project was developed and tested on physical hardware. Wokwi can be used to 
 2. Add a `wokwi.toml` file in the project root.
 3. Add a `diagram.json` containing the supported components.
 4. Connect the OLED to GPIO 8 (SDA) and GPIO 9 (SCL).
-5. Connect the buttons to GPIO 4, GPIO 5, and GPIO 6, with their other terminals connected to GND.
+5. Connect the six buttons to GPIO 4, GPIO 5, GPIO 6, GPIO 7, GPIO 18, and GPIO 10, with their other terminals connected to GND.
 6. Start the simulator using the Wokwi extension in VS Code.
 
 Example `wokwi.toml`:
@@ -544,6 +549,9 @@ Use this checklist when testing the physical device.
 | 6 | Auto-advance | Let a track finish | Next track starts automatically |
 | 7 | Playlist loop | Finish the last track | Playback returns to the first track |
 | 8 | Pause/Resume | Press Play/Pause twice | Playback pauses and resumes |
+| Volume Up | Press Volume Up | Volume increases by one level and mute is disabled |
+| Volume Down | Press Volume Down | Volume decreases by one level and mute is disabled |
+| Mute/Unmute | Press Mute twice | Audio becomes silent, then returns to the selected volume |
 | 9 | Next | Press Next | Player skips to the next track |
 | 10 | Back under 3 seconds | Press Back shortly after a track starts | Previous track plays |
 | 11 | Back after 3 seconds | Press Back during playback | Current track restarts |
@@ -644,6 +652,7 @@ The internal flash approach was selected for the final implementation because it
 - **Supported format:** The recommended and intended format is uncompressed 16-bit PCM WAV. Other encodings and bit depths are not supported unless explicitly handled by the firmware.
 - **Filename restrictions:** Filenames use the 8.3 uppercase format because long-filename support is not enabled.
 - **Volume control:** No software volume control is currently implemented.
+- **Volume range:** Software volume uses 11 levels (0–10). Level 10 applies the original sample amplitude; lower levels scale the PCM samples before I2S output.
 - **Amplifier output:** The MAX98357A is a mono amplifier, so the speaker output is mono.
 - **Button handling:** Buttons are polled during the playback loop rather than handled through application-level GPIO interrupts.
 - **PSRAM:** The board's 8 MB PSRAM is currently unused.
@@ -655,7 +664,7 @@ The internal flash approach was selected for the final implementation because it
 Possible improvements for future versions include:
 
 1. **MP3 decoding** – Integrate an audio decoder, such as an ESP audio codec or Helix-based component, to reduce storage requirements for longer playlists.
-2. **Software volume control** – Add digital sample scaling and use long-press actions or additional buttons for volume adjustment.
+2. **Improved volume controls** – Consider adding a volume indicator or a more flexible control method, such as long-press adjustment.
 3. **Multi-task architecture** – Separate file reading, audio playback, and OLED/button handling into FreeRTOS tasks.
 4. **PSRAM ring buffer** – Use PSRAM to buffer audio data between the file-reader and playback tasks.
 5. **GPIO interrupt handling** – Replace button polling with GPIO interrupts where appropriate.
@@ -697,4 +706,3 @@ Song files are included for educational and non-commercial demonstration purpose
 - **Ivan Lindel A. Hayahay**
 - **Marie June G. Lomo**
 - **Kate Alexia R. Pansoy**
-udio_Player.md…]()
