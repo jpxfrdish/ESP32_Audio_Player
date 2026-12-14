@@ -1,228 +1,490 @@
-ESP32-S3 Flash-Based WAV Audio Player
-A standalone digital music player built on the ESP32-S3 using ESP-IDF v6.1 and FreeRTOS. It plays 16-bit PCM WAV songs stored in a FAT partition of the board's internal 16 MB flash. Audio goes out over I2S to a MAX98357A class-D amplifier. A SSD1306 OLED shows the track name, elapsed and total time, and a progress bar. Three push buttons provide Play/Pause, Back and Next.
+[README_ESP32_Audio_Player.md](https://github.com/user-attachments/files/36305847/README_ESP32_Audio_Player.md)[Uploading README_ESP32_A# ESP32-S3 Flash-Based WAV Audio Player
 
-Project Overview
-This project shows how a low-cost microcontroller can work as a self-contained media player, with no SD card, PC or network connection.
+A standalone digital audio player built with the **ESP32-S3**, **ESP-IDF v6.1**, and **FreeRTOS**. It plays WAV audio files stored in the board's internal flash memory—no SD card, computer, or network connection is required during playback.
 
-The songs are converted on a PC to 12 kHz, mono, 16-bit WAV with ffmpeg. At build time they are packed into a FAT file-system image, which is flashed into a dedicated storage partition next to the firmware. At runtime the firmware:
+Audio is sent through the I2S peripheral to a **MAX98357A I2S amplifier** and speaker. A **128×64 SSD1306 OLED** displays the current track, playback status, elapsed time, total duration, and progress bar. Three push buttons control playback.
 
-mounts that partition read-only at /audio,
-scans and sorts all .WAV files,
-parses each file's RIFF header,
-streams the samples through I2S DMA to the amplifier,
-updates the OLED and responds to the buttons.
-The storage design changed during development: embedded binary, then SD card, then a flash partition. The reasons are covered in Engineering Decisions.
+---
 
-Features
-Plays uncompressed PCM WAV files (16-bit, mono or stereo, 8 kHz – 48 kHz)
-Reads the sample rate from each file and reconfigures the I2S clock automatically per track
-Mono-to-stereo sample duplication for mono sources
-Songs stored in an internal ~15 MB FAT flash partition, mounted read-only
-Playlist built at boot: scans /audio for .wav files and sorts them alphabetically
-Play/Pause, Next, and Back buttons:
-Back within the first 3 s of a song goes to the previous track
-Back after 3 s restarts the current track
-Continuous playlist loop: after the last track it returns to the first
-128×64 OLED UI:
-track number and title
-elapsed and total time
-progress bar
-sample rate
-status (PLAYING / PAUSED)
-Graceful degradation: if the OLED is missing or fails to start, playback continues without a display
-Error screens for missing partition (NO AUDIO PARTITION) and empty playlist (NO WAV FILES)
-Software-debounced buttons using the internal pull-ups (no external resistors)
-Learning Objectives
-Configure and use the ESP32-S3 I2S peripheral with DMA for real-time audio output
-Understand digital audio fundamentals:
-sample rate
-bit depth
-channels
-the Nyquist limit
-the cost of uncompressed audio in storage
-Parse a binary file format (RIFF/WAVE chunk structure) in C
-Design a custom flash partition table and use the FAT file system / VFS on an embedded device
-Drive an I2C display at register level (SSD1306 command set, page-addressed framebuffer)
-Read GPIO inputs with pull-ups and software debouncing
-Structure firmware around FreeRTOS blocking I/O and ISR-driven drivers
-Diagnose real hardware faults:
-I2C bus held low
-SD card under-voltage
-Diagnose build-environment faults (antivirus blocking the compiler)
-System Architecture
-ESP32-S3 (N16R8)
-Development PC
-ffmpeg: 12 kHz, mono, s16
-fatfs_create_rawflash_image
-idf.py build
-idf.py flash
-idf.py flash
-BCLK / LRC / DIN
-SDA / SCL
-Original songs
-flash_audio/*.WAV
-FAT image (storage.bin)
-main.c
-Firmware .bin
-16 MB Flashfactory app + storage FAT
-FATFS / VFS/audio (read-only)
-Player logic(app_main task)
-I2S0 + DMA
-I2C master
-GPIO inputs
-MAX98357ADAC + Class-D amp
-Speaker
-SSD1306 OLED 128×64
-3 push buttons
-Data path: the flash storage partition is read through FATFS (fread, 1024 frames at a time) into a RAM buffer. Mono samples are duplicated to stereo, then i2s_channel_write() hands them to the DMA ring buffer. The I2S peripheral sends them to the MAX98357A, which drives the speaker.
+## Table of Contents
 
-FreeRTOS Architecture
-The firmware runs on ESP-IDF's FreeRTOS (SMP) across the ESP32-S3's two Xtensa LX7 cores.
+- [Project Overview](#project-overview)
+- [Features](#features)
+- [Learning Objectives](#learning-objectives)
+- [System Architecture](#system-architecture)
+- [Hardware Components](#hardware-components)
+- [Pin Configuration](#pin-configuration)
+- [FreeRTOS Architecture](#freertos-architecture)
+- [Playback Workflow](#playback-workflow)
+- [Repository Structure](#repository-structure)
+- [Getting Started](#getting-started)
+- [Preparing Audio Files](#preparing-audio-files)
+- [Building and Flashing](#building-and-flashing)
+- [Expected Serial Output](#expected-serial-output)
+- [Wokwi Simulation](#wokwi-simulation)
+- [Testing and Verification](#testing-and-verification)
+- [Static Code Analysis](#static-code-analysis)
+- [Engineering Decisions](#engineering-decisions)
+- [Limitations](#limitations)
+- [Future Improvements](#future-improvements)
+- [References](#references)
+- [Acknowledgments](#acknowledgments)
+- [Authors](#authors)
 
-Layer	Component	Role
-Application	app_main task	Initialization, playlist management, playback loop, UI, button polling
-Driver	I2S driver (driver/i2s_std.h)	DMA descriptor management; ISR signals the task when DMA buffers free up
-Driver	I2C master driver (driver/i2c_master.h)	Blocking transactions to the OLED
-Middleware	FATFS + VFS + wear-levelling-free raw flash access	POSIX file API (fopen, fread, opendir) over the storage partition
-Kernel	FreeRTOS scheduler, idle tasks, esp_timer	Scheduling, idle and watchdog feeding, microsecond timestamps
-The design uses one application task with blocking I/O:
+---
 
-i2s_channel_write() blocks while the DMA buffers are full. The playback task sleeps until the hardware has consumed audio. Playback is therefore paced by the I2S clock, not by software timers, and the CPU is mostly idle (letting the idle task feed the task watchdog).
-When paused, the task calls vTaskDelay() between button polls, so it yields the CPU instead of busy-waiting.
-Hardware / Simulated Components
-Component	Description	Qty
-ESP32-S3 DevKit (N16R8)	Dual-core 240 MHz MCU, 16 MB flash, 8 MB PSRAM	1
-MAX98357A breakout	I2S DAC + 3 W class-D mono amplifier	1
-Speaker	4 Ω or 8 Ω, ≤ 3 W	1
-SSD1306 OLED	0.96" 128×64, I2C (address 0x3C)	1
-Tactile push button	Momentary, normally open	3
-Breadboard + jumper wires	—	—
-USB-C cable	Power, flashing, serial monitor	1
-An SD-card module was evaluated and dropped (see Engineering Decisions). The SD version of the source is kept in main/main_sd.c.txt for reference.
+## Project Overview
 
-Pin Configuration
-Function	ESP32-S3 GPIO	Connects to
-I2S BCLK (bit clock)	GPIO 15	MAX98357A BCLK
-I2S WS (word select / LR clock)	GPIO 16	MAX98357A LRC
-I2S DOUT (serial data)	GPIO 17	MAX98357A DIN
-I2C SDA	GPIO 8	OLED SDA
-I2C SCL	GPIO 9	OLED SCL
-PLAY / PAUSE button	GPIO 4	Button → GND (internal pull-up)
-BACK button	GPIO 5	Button → GND (internal pull-up)
-NEXT button	GPIO 6	Button → GND (internal pull-up)
-MAX98357A VIN	5V	—
-OLED VCC	3V3	—
-All GND	GND	Common ground
-Pins avoided on purpose:
+This project demonstrates how a microcontroller can function as a self-contained digital audio player using its internal flash storage.
 
-GPIO	Reason
-0, 3, 45, 46	Strapping pins that set the boot mode
-19, 20	Native USB D− / D+
-26 – 37	Used internally by the octal flash and PSRAM (N16R8)
-43, 44	UART0 console (TX / RX)
-Task Design
-Task	Created by	Core	Priority	Responsibility
-main (app_main)	ESP-IDF startup	0	1	Hardware init, mount, scan, playback loop, buttons, OLED
-ipc0 / ipc1	ESP-IDF	0 / 1	high	Inter-processor calls (system)
-esp_timer	ESP-IDF	0	high	High-resolution timer service (system)
-IDLE0 / IDLE1	FreeRTOS	0 / 1	0	Idle, task-watchdog feed
-I2S DMA ISR	I2S driver	—	interrupt	Marks DMA buffers as sent and wakes the writer
-Playback loop (inside play_file):
+Audio files are converted on a computer into **12 kHz, mono, 16-bit PCM WAV files** using FFmpeg. During the build process, the files in `flash_audio/` are packaged into a FAT file-system image. The image is then flashed into a dedicated storage partition alongside the firmware.
 
-Poll the buttons (debounced) and act on Pause, Next or Back.
-fread() up to BUFFER_FRAMES (1024) frames from the WAV data chunk.
-If the file is mono, expand it to interleaved stereo.
-i2s_channel_write(), which blocks until there is DMA space.
-Every 500 ms (esp_timer_get_time()), redraw the OLED.
-At end of file, return NEXT.
-I2S DMA configuration: dma_desc_num = 8, dma_frame_num = 511. That is about 4088 frames of buffered audio, roughly 0.34 s at 12 kHz. It is enough to cover OLED redraws and file-system reads without underruns.
+At startup, the firmware:
 
-Inter-Task Communication
-The application uses one task, so there are no user-defined queues, semaphores or event groups. Communication still happens between the task and interrupt context, inside the drivers:
+1. Initializes the ESP32-S3 peripherals.
+2. Mounts the audio partition as a read-only file system at `/audio`.
+3. Scans the directory and sorts available WAV files alphabetically.
+4. Reads and validates each WAV file's RIFF header.
+5. Configures the I2S clock according to the current track's sample rate.
+6. Streams audio samples through I2S DMA to the MAX98357A amplifier.
+7. Updates the OLED display and checks the control buttons during playback.
 
-Mechanism	Between	Purpose
-I2S driver internal message queue	I2S DMA ISR → app_main	The ISR posts each completed DMA descriptor; i2s_channel_write() blocks on this queue. This is the producer/consumer flow control for audio.
-I2C driver internal synchronization	I2C ISR → app_main	Blocks the caller until an OLED transaction finishes or times out
-Shared state (task-local variables)	Within app_main	Play/pause flag, current track index, elapsed bytes
-A single task was chosen on purpose. Playback, buttons and UI all depend on the same state (current track and position). Keeping them in one task avoids races and locking, and the blocking I2S write already gives real-time pacing. See Future Improvements for a multi-task version.
+The storage approach changed during development. Embedded audio binaries and an SD-card solution were evaluated before the project adopted a dedicated FAT partition in the ESP32-S3's internal flash. The reasons for this decision are discussed in [Engineering Decisions](#engineering-decisions).
 
-State Machine
-OLED / buttons / I2Sready\n(OLED failure isnon-fatal)
-mount fails
-/audio mounted
-0 WAV files
-≥1 WAV file
-header valid,\nI2S clock setto file rate
-invalid file → skip to next
-PLAY pressed\n(I2Sdisabled)
-PLAY pressed\n(I2Sre-enabled)
-NEXT pressed / end offile\n(index + 1, wraps to 0)
-BACK pressed\n(< 3 s →previous, ≥ 3 s → restart)
-NEXT / BACK pressed
-Init
-Mount
-Halt_NoPartition
-Scan
-Halt_NoFiles
-OpenTrack
-Playing
-Paused
-State	OLED shows	I2S
-Init / Mount / Scan	Status messages	Enabled, idle
-Playing	Track #, title, mm:ss / mm:ss, progress bar, rate, PLAYING	Enabled, streaming
-Paused	Same, with PAUSED	Disabled (i2s_channel_disable)
-Halt_NoPartition	NO AUDIO PARTITION	—
-Halt_NoFiles	NO WAV FILES	—
-Repository Structure
+## Features
+
+### Audio Playback
+- Plays uncompressed 16-bit PCM WAV files.
+- Supports mono and stereo WAV sources within the firmware's accepted sample-rate range of 8–48 kHz.
+- Reads the sample rate from each file and reconfigures the I2S clock for each track.
+- Converts mono samples into interleaved stereo output for I2S transmission.
+- Streams audio using DMA to reduce CPU involvement during playback.
+
+### Internal Flash Storage
+- Stores songs in an approximately 15 MB FAT partition.
+- Mounts the audio partition as read-only.
+- Scans `/audio` at startup and sorts WAV files alphabetically.
+- Uses 8.3 uppercase filenames because long-filename support is not enabled.
+
+### Playback Controls
+- **Play/Pause:** Starts, pauses, or resumes playback.
+- **Next:** Skips to the next track.
+- **Back:** Returns to the previous track when pressed within the first 3 seconds; otherwise, restarts the current track.
+- Automatically advances to the next track when the current track finishes.
+- Loops back to the first track after the last track.
+
+### OLED Display
+The SSD1306 OLED displays:
+- Current track number and filename.
+- Elapsed playback time.
+- Total track duration.
+- Playback progress bar.
+- Sample rate.
+- `PLAYING` or `PAUSED` status.
+
+### Error Handling
+- Displays `NO AUDIO PARTITION` if the storage partition cannot be mounted.
+- Displays `NO WAV FILES` if no supported audio files are found.
+- Allows audio playback to continue if OLED initialization fails.
+
+### Button Handling
+- Uses internal GPIO pull-up resistors.
+- Uses active-low button inputs.
+- Implements software debouncing without requiring external pull-up resistors.
+
+---
+
+## Learning Objectives
+
+This project provides practical experience with:
+
+- Configuring the ESP32-S3 I2S peripheral and DMA for audio output.
+- Understanding sample rates, bit depth, audio channels, and the Nyquist limit.
+- Understanding the storage requirements of uncompressed audio.
+- Parsing RIFF/WAVE binary file structures using C.
+- Creating custom ESP32 flash partition tables.
+- Using FATFS and VFS on an embedded device.
+- Communicating with an SSD1306 OLED through I2C.
+- Reading GPIO inputs and implementing software debouncing.
+- Structuring firmware around FreeRTOS and blocking driver operations.
+- Troubleshooting hardware problems, including I2C bus issues and SD-card initialization failures.
+- Diagnosing build-environment issues, including antivirus interference with compiler processes.
+
+---
+
+## System Architecture
+
+### Hardware and Software Overview
+
+```mermaid
+flowchart TB
+    PC["Development PC"]
+    FF["FFmpeg<br/>Convert audio to WAV"]
+    SRC["flash_audio/*.WAV"]
+    BUILD["ESP-IDF Build System<br/>Generate FAT image and firmware"]
+    FLASH["ESP32-S3 Internal 16 MB Flash"]
+    APP["Factory Application<br/>Firmware"]
+    FAT["FAT Audio Partition"]
+    FW["Player Firmware<br/>app_main task"]
+    FS["FATFS / VFS<br/>/audio (read-only)"]
+    I2S["I2S0 + DMA"]
+    OLED["SSD1306 OLED<br/>128 × 64"]
+    BTN["3 Push Buttons"]
+    AMP["MAX98357A<br/>I2S Class-D Amplifier"]
+    SPK["Speaker"]
+
+    PC --> FF --> SRC --> BUILD
+    BUILD --> FLASH
+    FLASH --> APP
+    FLASH --> FAT
+    APP --> FW
+    FW --> FS
+    FAT --> FS
+    FS --> FW
+    FW --> I2S
+    FW <--> OLED
+    BTN --> FW
+    I2S --> AMP --> SPK
+```
+
+### Audio Data Flow
+
+1. WAV files are placed in the `flash_audio/` directory.
+2. The ESP-IDF build system packages the files into a FAT image.
+3. The FAT image is flashed into the dedicated storage partition.
+4. At runtime, FATFS reads audio data from the mounted `/audio` directory.
+5. The firmware reads up to 1,024 audio frames into a RAM buffer.
+6. Mono samples are duplicated into stereo output samples.
+7. `i2s_channel_write()` transfers the samples to the I2S DMA buffers.
+8. The MAX98357A receives the digital audio signal and drives the speaker.
+
+---
+
+## Hardware Components
+
+| Component | Description | Quantity |
+|---|---|---:|
+| ESP32-S3 DevKit (N16R8) | Dual-core 240 MHz MCU, 16 MB flash, 8 MB PSRAM | 1 |
+| MAX98357A breakout | I2S DAC and 3 W Class-D mono amplifier | 1 |
+| Speaker | 4 Ω or 8 Ω, rated at no more than 3 W | 1 |
+| SSD1306 OLED | 0.96-inch, 128×64, I2C, address `0x3C` | 1 |
+| Tactile push buttons | Momentary, normally open | 3 |
+| Breadboard and jumper wires | Circuit connections | As needed |
+| USB-C cable | Power, flashing, and serial monitoring | 1 |
+
+**Note:** An SD-card module was evaluated during development but was not used in the final flash-based implementation. The earlier SD-card source is retained in `main/main_sd.c.txt` for reference only.
+
+---
+
+## Pin Configuration
+
+| Function | ESP32-S3 GPIO | Connection |
+|---|---:|---|
+| I2S BCLK | GPIO 15 | MAX98357A BCLK |
+| I2S WS / LRCLK | GPIO 16 | MAX98357A LRC |
+| I2S DOUT | GPIO 17 | MAX98357A DIN |
+| I2C SDA | GPIO 8 | OLED SDA |
+| I2C SCL | GPIO 9 | OLED SCL |
+| Play/Pause button | GPIO 4 | Button to GND |
+| Back button | GPIO 5 | Button to GND |
+| Next button | GPIO 6 | Button to GND |
+| MAX98357A VIN | 5V | Board 5V supply |
+| OLED VCC | 3.3V | Board 3.3V supply |
+| Ground | GND | Common ground |
+
+The buttons use the ESP32-S3's internal pull-up configuration. Pressing a button connects its GPIO pin to GND.
+
+### GPIO Pins Avoided
+
+| GPIO | Reason |
+|---|---|
+| 0, 3, 45, 46 | Strapping pins associated with boot configuration |
+| 19, 20 | Native USB D− and D+ |
+| 26–37 | Used internally by octal flash and PSRAM on the N16R8 module |
+| 43, 44 | UART0 console TX and RX |
+
+---
+
+## FreeRTOS Architecture
+
+The firmware runs on the ESP-IDF FreeRTOS SMP implementation across the ESP32-S3's two Xtensa LX7 cores.
+
+The application uses a **single main task** for initialization, playlist management, playback, OLED updates, and button polling.
+
+| Layer / Component | Responsibility |
+|---|---|
+| `app_main` task | Hardware initialization, storage mounting, playlist scanning, playback, OLED updates, and button polling |
+| I2S driver (`driver/i2s_std.h`) | Handles I2S communication and DMA buffer management |
+| I2C master driver (`driver/i2c_master.h`) | Handles communication with the OLED |
+| FATFS + VFS | Provides file-system access to the audio partition |
+| FreeRTOS scheduler | Schedules tasks and manages processor time |
+| I2S DMA interrupt | Signals completion of DMA transfers to the driver |
+
+### Why Use a Single Application Task?
+
+The project uses one application task to keep playback state management simple. The current track, playback position, buttons, and OLED display all depend on shared playback information.
+
+Using one task avoids additional synchronization between separate application tasks. The blocking `i2s_channel_write()` operation also allows the I2S hardware to pace audio playback.
+
+During playback, the task waits when DMA buffers are full instead of continuously sending data. When paused, it uses `vTaskDelay()` between button checks to yield CPU time.
+
+### I2S DMA Configuration
+
+| Setting | Value |
+|---|---:|
+| DMA descriptor count | 8 |
+| DMA frames per descriptor | 511 |
+| Approximate buffered frames | 4,088 |
+| Approximate buffer duration at 12 kHz | 0.34 seconds |
+
+The buffer provides time for OLED updates and file-system reads while helping prevent audio interruptions.
+
+### Inter-Task and Driver Communication
+
+There are no application-defined queues, semaphores, or event groups because the application uses one main task.
+
+The ESP-IDF drivers still manage synchronization internally:
+
+| Mechanism | Purpose |
+|---|---|
+| I2S driver synchronization | Coordinates DMA completion and blocking audio writes |
+| I2C driver synchronization | Coordinates OLED transactions and timeouts |
+| Task-local playback state | Maintains the play/pause flag, track index, and playback position |
+
+---
+
+## Playback Workflow
+
+The player follows this general sequence:
+
+```mermaid
+flowchart TD
+    A([Start]) --> B["Initialize peripherals"]
+    B --> C["Mount audio partition"]
+    C --> D{"Partition mounted?"}
+    D -- No --> E["Display NO AUDIO PARTITION"]
+    E --> Z([Stop])
+    D -- Yes --> F["Scan /audio for WAV files"]
+    F --> G{"WAV files found?"}
+    G -- No --> H["Display NO WAV FILES"]
+    H --> Z
+    G -- Yes --> I["Sort playlist alphabetically"]
+    I --> J["Open current track"]
+    J --> K["Validate WAV header"]
+    K --> L{"Valid WAV file?"}
+    L -- No --> M["Skip to next track"]
+    M --> J
+    L -- Yes --> N["Configure I2S sample rate"]
+    N --> O["Start playback"]
+    O --> P["Read audio data and send through I2S"]
+    P --> Q["Update OLED and check buttons"]
+    Q --> R{"Playback action?"}
+    R -- Pause --> S["Pause I2S"]
+    S --> T["Wait for Play"]
+    T --> O
+    R -- Next --> J
+    R -- Back --> U["Previous track or restart current"]
+    U --> J
+    R -- End of file --> V["Advance playlist index"]
+    V --> J
+```
+
+### Playback Controls
+
+| Button / Event | Behavior |
+|---|---|
+| Play/Pause | Pauses or resumes the current track |
+| Next | Advances to the next track |
+| Back within the first 3 seconds | Plays the previous track |
+| Back after the first 3 seconds | Restarts the current track |
+| End of file | Automatically advances to the next track |
+| End of playlist | Returns to the first track |
+
+---
+
+## Repository Structure
+
+```text
 ESP32_Audio_Player/
-├── CMakeLists.txt          # Top-level ESP-IDF project file
-├── partitions.csv          # Custom partition table (1 MB app + ~15 MB FAT storage)
-├── sdkconfig               # Project configuration (16 MB flash, custom partitions)
-├── .gitignore              # Excludes build/, sdkconfig.old, etc.
-├── README.md               # This file
-├── flash_audio/            # Songs packed into the FAT image (8.3 UPPERCASE names)
+│
+├── .devcontainer/
+├── .vscode/
+├── .clangd
+├── .gitignore
+├── CMakeLists.txt
+├── partitions.csv
+├── README.md
+│
+├── flash_audio/
 │   ├── ALABANG2.WAV
 │   ├── BABY123.WAV
 │   └── DEPENDS.WAV
+│
 └── main/
-    ├── CMakeLists.txt      # Component registration + FAT image generation
-    ├── main.c              # Player firmware (flash-partition version)
-    └── main_sd.c.txt       # Archived SD-card version (reference only, not compiled)
-Partition table (partitions.csv):
+    ├── CMakeLists.txt
+    ├── main.c
+    └── main_sd.c.txt
+```
 
-Name	Type	SubType	Offset	Size	Purpose
-nvs	data	nvs	0x9000	24 KB	Non-volatile key/value storage
-phy_init	data	phy	0xF000	4 KB	RF calibration data
-factory	app	factory	0x10000	1 MB	Firmware
-storage	data	fat	0x110000	15,296 KB	Song file system
-Getting Started
-Prerequisites
-ESP-IDF v6.1 (installation guide)
-Git
-ffmpeg, to convert songs
-ESP32-S3 board with 16 MB flash, wired as in Pin Configuration
-Clone
-git clone https://github.com/<your-username>/ESP32_Audio_Player.git
+| File / Directory | Description |
+|---|---|
+| `CMakeLists.txt` | Top-level ESP-IDF project configuration |
+| `partitions.csv` | Custom flash partition table |
+| `flash_audio/` | WAV files included in the FAT storage image |
+| `main/main.c` | Main firmware for the flash-based player |
+| `main/CMakeLists.txt` | Component registration and FAT image generation |
+| `main/main_sd.c.txt` | Archived SD-card implementation; not compiled |
+| `README.md` | Project documentation |
+
+### Partition Table
+
+The project uses a custom partition table for the ESP32-S3's 16 MB flash.
+
+| Name | Type | Subtype | Offset | Size | Purpose |
+|---|---|---|---:|---:|---|
+| `nvs` | data | nvs | `0x9000` | 24 KB | Non-volatile storage |
+| `phy_init` | data | phy | `0xF000` | 4 KB | RF calibration data |
+| `factory` | app | factory | `0x10000` | 1 MB | Firmware |
+| `storage` | data | fat | `0x110000` | 15,296 KB | Audio file system |
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+Before building the project, prepare the following:
+
+- ESP32-S3 DevKit with 16 MB flash (N16R8).
+- ESP-IDF v6.1.
+- Git.
+- FFmpeg.
+- Required hardware components listed in [Hardware Components](#hardware-components).
+- USB-C cable for programming and serial monitoring.
+
+### 1. Clone the Repository
+
+Open an ESP-IDF terminal or command prompt and run:
+
+```bash
+git clone https://github.com/jpxfrdish/ESP32_Audio_Player.git
 cd ESP32_Audio_Player
-Prepare songs
-Convert each song to 12 kHz, mono, 16-bit PCM, without metadata. Use 8.3 uppercase file names, because long file names are not enabled.
+```
 
+### 2. Prepare the Audio Files
+
+Place your converted WAV files inside the `flash_audio/` directory.
+
+Use uppercase 8.3 filenames, such as:
+
+```text
+SONGNAME.WAV
+```
+
+See [Preparing Audio Files](#preparing-audio-files) for the conversion command.
+
+---
+
+## Preparing Audio Files
+
+The recommended audio format for this project is:
+
+| Property | Recommended Format |
+|---|---|
+| File format | WAV |
+| Encoding | Uncompressed PCM |
+| Sample rate | 12,000 Hz |
+| Channels | Mono |
+| Bit depth | 16-bit |
+| Filename | 8.3 uppercase format |
+
+Use FFmpeg to convert an audio file:
+
+```bash
 ffmpeg -y -i input.mp3 -ac 1 -ar 12000 -sample_fmt s16 -map_metadata -1 flash_audio/SONGNAME.WAV
-Storage budget:
+```
 
-12 kHz × 2 bytes × 1 channel = 24 KB/s ≈ 1.44 MB per minute
-Keep the whole flash_audio/ folder under about 14.8 MB, roughly 10 minutes of audio.
-Building the Project
-Open an ESP-IDF terminal (or load the IDF environment in PowerShell), then:
+### Storage Budget
 
+For 12 kHz, mono, 16-bit PCM audio:
+
+```text
+12,000 samples/second × 2 bytes × 1 channel
+= 24,000 bytes/second
+≈ 24 KB/second
+≈ 1.44 MB/minute
+```
+
+The approximately 15 MB storage partition provides roughly 10 minutes of audio, depending on file-system overhead and the actual available partition space.
+
+Keep the complete `flash_audio/` directory within the available storage capacity.
+
+---
+
+## Building and Flashing
+
+Open an ESP-IDF terminal with the ESP-IDF environment loaded.
+
+### 1. Set the Target
+
+```bash
 idf.py set-target esp32s3
-idf.py build
-idf.py -p COM22 flash monitor
-idf.py build compiles the firmware and generates the FAT image from flash_audio/ (fatfs_create_rawflash_image(... FLASH_IN_PROJECT) in main/CMakeLists.txt).
-idf.py flash writes the bootloader, the partition table, the app and the ~15 MB storage image. The first flash takes 1–3 minutes.
-Press Ctrl + ] to leave the monitor.
-Expected serial output:
+```
 
+### 2. Build the Project
+
+```bash
+idf.py build
+```
+
+The build process compiles the firmware and generates the FAT image from the files in `flash_audio/`. The image generation is configured in `main/CMakeLists.txt` using `fatfs_create_rawflash_image()`.
+
+### 3. Flash the ESP32-S3
+
+Replace `COM22` with the serial port assigned to your ESP32-S3:
+
+```bash
+idf.py -p COM22 flash
+```
+
+The flashing process writes the bootloader, partition table, firmware, and audio storage image.
+
+### 4. Open the Serial Monitor
+
+```bash
+idf.py -p COM22 monitor
+```
+
+To exit the serial monitor, press:
+
+```text
+Ctrl + ]
+```
+
+### Windows Build Troubleshooting
+
+Some antivirus programs may interfere with compiler processes, producing an error similar to:
+
+```text
+ninja: fatal: CreateProcess: Access is denied
+```
+
+If this occurs, check your antivirus settings and consider adding the ESP-IDF installation and project directories to its exclusions, if appropriate.
+
+You can also retry the build with one job at a time:
+
+```bash
+ninja -C build/bootloader -j 1
+ninja -C build -j 1
+```
+
+---
+
+## Expected Serial Output
+
+A successful startup should produce messages similar to:
+
+```text
 I (...) player: OLED ready
 I (...) player: Audio partition mounted at /audio
 I (...) player: FLASH: ALABANG2.WAV
@@ -230,123 +492,209 @@ I (...) player: FLASH: BABY123.WAV
 I (...) player: FLASH: DEPENDS.WAV
 I (...) player: Found 3 WAV file(s)
 I (...) player: Playing 1/3: ALABANG2.WAV (12000 Hz, mono)
-Windows note: some antivirus products block the compiler when many processes start at once (ninja: fatal: CreateProcess: Access is denied). Either add C:\Espressif, C:\esp and the project folder as antivirus exclusions, or build serially and retry:
+```
 
-ninja -C build\bootloader -j 1
-ninja -C build -j 1
-Running the Wokwi Simulation
-This project was developed and verified on physical hardware. Wokwi supports the ESP32-S3, the SSD1306 and push buttons, so the UI, button logic and boot/state flow can be simulated. Wokwi has no MAX98357A part, so the audio itself cannot be heard in simulation.
+The exact messages may vary depending on the audio files and firmware version.
 
-To set up a simulation in VS Code with the Wokwi extension:
+---
 
-Build the project (idf.py build).
-Add a wokwi.toml in the project root:
+## Wokwi Simulation
+
+The project was developed and tested on physical hardware. Wokwi can be used to simulate supported components, including the ESP32-S3, SSD1306 OLED, and push buttons.
+
+**Simulation limitation:** Wokwi does not provide the MAX98357A component used by this project, so actual audio output cannot be heard through the simulation.
+
+### Basic Setup
+
+1. Build the project using `idf.py build`.
+2. Add a `wokwi.toml` file in the project root.
+3. Add a `diagram.json` containing the supported components.
+4. Connect the OLED to GPIO 8 (SDA) and GPIO 9 (SCL).
+5. Connect the buttons to GPIO 4, GPIO 5, and GPIO 6, with their other terminals connected to GND.
+6. Start the simulator using the Wokwi extension in VS Code.
+
+Example `wokwi.toml`:
+
+```toml
 [wokwi]
 version = 1
 firmware = 'build/flasher_args.json'
 elf = 'build/ESP32_Audio_Player.elf'
-Add a diagram.json with an board-esp32-s3-devkitc-1, a board-ssd1306 (SDA → GPIO 8, SCL → GPIO 9) and three wokwi-pushbutton parts (GPIO 4 / 5 / 6 → GND).
-Run Wokwi: Start Simulator.
-Status: simulation not yet verified; fill in after testing.
+```
 
-Unit Testing
-No automated unit tests are included yet. Testing was done as hardware-in-the-loop functional tests (see Functional Verification).
+**Status:** The simulation setup has not yet been verified. Actual simulation behavior should be confirmed before treating it as a tested feature.
 
-Recommended next step: move the hardware-independent logic into its own component and test it with ESP-IDF's Unity framework.
+---
 
-Function	Suggested test cases
-wav_open()	Valid mono/stereo header; extra LIST chunk before data; 8-bit file (reject); 96 kHz (reject); truncated data size (clamp to file size)
-make_title()	Strips the .WAV extension; truncates long names to the OLED width
-Track index wrap	Next on the last track → 0; Back on track 0 → last
-Back-button rule	Position < 3 s → previous; ≥ 3 s → restart
-Unity tests would be run with ESP-IDF's unit-test app or on the host (linux target):
+## Testing and Verification
 
-idf.py --preview set-target linux
-idf.py build
-./build/ESP32_Audio_Player.elf
-Static Code Analysis
-Tool	How it is applied
-GCC warnings	ESP-IDF compiles with -Wall -Wextra -Werror and -std=gnu23. main.c builds with zero warnings.
-clang-tidy (via ESP-IDF)	idf.py clang-check (requires idf_tools.py install esp-clang). Report: idf.py clang-html-report.
-cppcheck (optional)	cppcheck --enable=warning,style,performance --std=c11 main/main.c
-Coding practices applied:
+Automated unit tests are not currently included. Testing was performed through hardware-in-the-loop functional checks.
 
-Every ESP-IDF call that can fail is checked. Fatal ones use ESP_ERROR_CHECK; recoverable ones (OLED, file open) are handled gracefully.
-WAV header fields are bounds-checked before use, and the data length is clamped to the real file size.
-Fixed-size buffers with explicit bounds (MAX_TRACKS, BUFFER_FRAMES).
-File handles are always closed (fclose) on every exit path of play_track.
-Functional Verification
-Tick each result after testing on the hardware.
+### Functional Verification Checklist
 
-#	Test	Procedure	Expected result	Result
-1	Build	idf.py build	Builds with 0 errors / 0 warnings; partition table printed	☐
-2	Flash	idf.py flash	Bootloader, app and storage image written	☐
-3	Partition mount	Boot and watch the monitor	Audio partition mounted at /audio	☐
-4	Track scan	Boot	Found 3 WAV file(s), sorted alphabetically	☐
-5	Playback	Listen	Track 1 plays clearly at the correct speed and pitch	☐
-6	Auto-advance	Let a track finish	Next track starts automatically	☐
-7	Playlist wrap	Finish the last track	Returns to track 1	☐
-8	Pause / Resume	Press PLAY twice	Audio stops / resumes at the same point; OLED shows PAUSED	☐
-9	Next	Press NEXT	Skips to the next track	☐
-10	Back (< 3 s)	Press BACK right after a track starts	Previous track	☐
-11	Back (≥ 3 s)	Press BACK mid-track	Current track restarts	☐
-12	OLED UI	Observe	Title, time, progress bar update about every 0.5 s	☐
-13	No OLED	Disconnect OLED, reset	Warning logged; audio still plays	☐
-14	Empty storage	Flash with empty flash_audio/	OLED shows NO WAV FILES	☐
-Engineering Decisions
-Decision	Alternatives considered	Rationale
-WAV (PCM) format	MP3, AAC	No decoder library or CPU cost; samples go straight to I2S; easy to parse and debug
-12 kHz mono 16-bit	44.1 kHz stereo (CD)	CD quality ≈ 10.6 MB/min, so only about 1.4 min would fit in 15 MB. 12 kHz mono ≈ 1.44 MB/min gives about 10 min. The 6 kHz Nyquist bandwidth suits a small speaker.
-Internal flash FAT partition	Embedded binary (EMBED_FILES), SD card	Embedding is limited by app size and needs a rebuild per song. The SD module failed at init (send_op_cond timeout) because its on-board AMS1117 3.3 V regulator needs ~5 V input and was fed 3.3 V. The flash partition needs no extra hardware and uses the otherwise unused 15 MB.
-Read-only mount, raw image	Wear-levelled read/write FAT	Songs never change at runtime; read-only avoids wear-levelling overhead and flash wear
-8.3 file names	Long File Name (LFN) support	Keeps the FATFS configuration default and RAM use low
-MAX98357A I2S amp	ESP32 PWM / sigma-delta output	The ESP32-S3 has no internal DAC; I2S gives exact digital samples and much better audio quality
-Single task + blocking I2S write	Separate reader / player / UI tasks with queues	Simpler, no shared-state races; DMA flow control already paces playback
-Larger DMA buffer (8 × 511)	Default small buffers	Covers OLED redraw and flash read time without audio gaps
-Per-track I2S clock reconfiguration	Fixed sample rate	Any 8–48 kHz WAV plays at the correct pitch
-Non-fatal OLED init	ESP_ERROR_CHECK (abort)	A display fault (seen during development: I2C bus held low) should not stop audio
-Internal pull-ups, active-low buttons	External resistors	Fewer parts and simpler wiring
-Limitations
-Capacity: about 10 minutes of audio at 12 kHz mono, limited by the ~15 MB partition.
-Audio quality: 12 kHz sampling limits bandwidth to 6 kHz (radio-like quality).
-Updating songs requires reflashing the storage partition from a PC.
-Only 16-bit PCM WAV is supported (no MP3, 8-bit, 24-bit or compressed WAV).
-File names must be 8.3 uppercase (no LFN).
-No volume control. Loudness is fixed by the MAX98357A gain pin.
-Mono output only, because the MAX98357A is a single-channel amplifier.
-Buttons are polled inside the playback loop rather than interrupt-driven.
-The 8 MB PSRAM is unused.
-Future Improvements
-MP3 decoding (e.g. via the esp-audio-codec / Helix component) for roughly 10× more music in the same flash
-Software volume control (sample scaling) with long-press or extra buttons
-Multi-task architecture:
-a file-reader task feeds a PSRAM ring buffer
-a playback task drains it to I2S
-a UI task handles OLED and buttons
-the tasks talk through FreeRTOS queues and event groups
-GPIO interrupts for the buttons instead of polling
-SD card support with proper 5 V module power, for an unlimited library
-Long file names (enable CONFIG_FATFS_LFN_HEAP) to show full song titles
-Shuffle / repeat modes and resume last position saved in NVS
-Wi-Fi upload of new songs, or Bluetooth A2DP output
-Battery power with a LiPo charger and deep-sleep when idle
-Automated Unity unit tests and a CI pipeline (GitHub Actions build + clang-check)
-References and Acknowledgments
-References
+Use this checklist when testing the physical device.
 
-Espressif Systems, ESP-IDF Programming Guide (v6.1): I2S, I2C master, FAT file system, partition tables. https://docs.espressif.com/projects/esp-idf/
-Espressif Systems, ESP32-S3 Technical Reference Manual and ESP32-S3 Datasheet
-Analog Devices (Maxim Integrated), MAX98357A/MAX98357B Datasheet: I2S PCM class-D amplifier
-Solomon Systech, SSD1306 Datasheet: 128×64 OLED controller
-Microsoft / IBM, Multimedia Programming Interface and Data Specifications 1.0: RIFF/WAVE format
-Real Time Engineers Ltd., FreeRTOS Reference Manual. https://www.freertos.org/
-FFmpeg Project, FFmpeg Documentation. https://ffmpeg.org/documentation.html
-ChaN, FatFs – Generic FAT Filesystem Module. http://elm-chan.org/fsw/ff/
-Acknowledgments
+| # | Test | Procedure | Expected Result |
+|---:|---|---|---|
+| 1 | Build | Run `idf.py build` | Project builds successfully |
+| 2 | Flash | Run `idf.py flash` | Firmware and storage image are written |
+| 3 | Partition mount | Start the device | Audio partition mounts at `/audio` |
+| 4 | Track scan | Start the device | WAV files are detected and sorted alphabetically |
+| 5 | Playback | Listen to the first track | Audio plays at the correct speed and pitch |
+| 6 | Auto-advance | Let a track finish | Next track starts automatically |
+| 7 | Playlist loop | Finish the last track | Playback returns to the first track |
+| 8 | Pause/Resume | Press Play/Pause twice | Playback pauses and resumes |
+| 9 | Next | Press Next | Player skips to the next track |
+| 10 | Back under 3 seconds | Press Back shortly after a track starts | Previous track plays |
+| 11 | Back after 3 seconds | Press Back during playback | Current track restarts |
+| 12 | OLED display | Observe the screen during playback | Track, time, and progress update |
+| 13 | OLED unavailable | Disconnect the OLED and restart | Playback continues without the display |
+| 14 | Empty storage | Build and flash with no WAV files | OLED displays `NO WAV FILES` |
 
-Asst. Prof. Paul Rodolf P. Castor, M.Sc., course instructor, for the project guidelines
-Espressif Systems for ESP-IDF and its examples
-Song files are used for educational, non-commercial demonstration only
-Author(s): Ivan Lindel A. Hayahay, Marie June G. Lomo, Kate Alexia R. Pansoy
+---
 
+## Unit Testing
 
+No automated unit tests are included yet.
+
+A recommended next step is to move hardware-independent functions into a separate component and test them using the ESP-IDF Unity framework.
+
+| Function / Behavior | Suggested Test Cases |
+|---|---|
+| `wav_open()` | Valid mono/stereo headers; extra LIST chunk before data; unsupported bit depth; unsupported sample rate; truncated data size |
+| `make_title()` | Removes `.WAV` extension; handles filenames longer than the OLED display width |
+| Track index | Next on the last track wraps to the first; Back on the first track wraps to the last |
+| Back-button behavior | Position under 3 seconds selects the previous track; position at or above 3 seconds restarts the current track |
+
+These are proposed test cases, not a claim that automated tests have already been implemented.
+
+---
+
+## Static Code Analysis
+
+The project uses compiler warnings and can be checked with additional static-analysis tools.
+
+| Tool | Application |
+|---|---|
+| GCC warnings | ESP-IDF build uses warning options including `-Wall`, `-Wextra`, and `-Werror` |
+| clang-tidy / ESP-IDF clang-check | Additional code analysis through ESP-IDF |
+| cppcheck | Optional source-code analysis |
+
+### Example Commands
+
+Run the ESP-IDF clang check:
+
+```bash
+idf.py clang-check
+```
+
+Generate an HTML report, where supported by the installed ESP-IDF tools:
+
+```bash
+idf.py clang-html-report
+```
+
+Run cppcheck:
+
+```bash
+cppcheck --enable=warning,style,performance --std=c11 main/main.c
+```
+
+### Coding Practices
+
+- Check ESP-IDF function calls that may fail.
+- Use `ESP_ERROR_CHECK` for operations that should stop execution when they fail.
+- Handle recoverable errors, such as OLED initialization or file-opening failures, gracefully.
+- Validate WAV header fields before using them.
+- Check audio data length against the actual file size.
+- Use fixed-size buffers with explicit bounds.
+- Close file handles on all relevant exit paths.
+
+---
+
+## Engineering Decisions
+
+| Decision | Alternatives Considered | Reason |
+|---|---|---|
+| WAV / PCM format | MP3, AAC | PCM samples can be sent directly to I2S without requiring an audio decoder. The format is also straightforward to parse and debug. |
+| 12 kHz, mono, 16-bit audio | 44.1 kHz stereo | Lower storage requirements allow more audio to fit in the available flash partition. |
+| Internal flash FAT partition | Embedded binary, SD card | Provides dedicated audio storage without additional hardware and avoids using the application partition for every song. |
+| Read-only storage | Read/write FAT with wear levelling | Songs do not need to be modified during playback, so read-only access is sufficient. |
+| 8.3 filenames | Long filename support | Keeps the FATFS configuration simple and reduces additional memory requirements. |
+| MAX98357A I2S amplifier | PWM or sigma-delta output | Provides a digital I2S audio path and amplification. The ESP32-S3 does not have an internal DAC. |
+| Single application task | Separate reader, playback, and UI tasks | Simplifies shared-state management and avoids application-level synchronization. |
+| Larger DMA buffer | Smaller default buffers | Provides buffering time for file-system reads and OLED updates. |
+| Per-track I2S clock configuration | Fixed sample rate | Allows supported WAV files with different sample rates to play at the appropriate rate. |
+| Non-fatal OLED initialization | Aborting when OLED initialization fails | A display problem should not prevent audio playback. |
+| Internal GPIO pull-ups | External pull-up resistors | Reduces the number of additional components required for the buttons. |
+
+### Why the SD-Card Approach Was Dropped
+
+An SD-card module was evaluated during development but encountered an initialization timeout (`send_op_cond`). The module's onboard AMS1117 regulator and its power-input requirements were identified as a possible contributor to the issue.
+
+The internal flash approach was selected for the final implementation because it requires no additional storage module and uses the available flash capacity.
+
+---
+
+## Limitations
+
+- **Storage capacity:** Approximately 10 minutes of audio at the recommended 12 kHz, mono, 16-bit format, depending on available partition space.
+- **Audio bandwidth:** A 12 kHz sample rate has a Nyquist frequency of 6 kHz, resulting in limited audio bandwidth compared with CD-quality audio.
+- **Updating songs:** Replacing audio files requires rebuilding and reflashing the storage image from a computer.
+- **Supported format:** The recommended and intended format is uncompressed 16-bit PCM WAV. Other encodings and bit depths are not supported unless explicitly handled by the firmware.
+- **Filename restrictions:** Filenames use the 8.3 uppercase format because long-filename support is not enabled.
+- **Volume control:** No software volume control is currently implemented.
+- **Amplifier output:** The MAX98357A is a mono amplifier, so the speaker output is mono.
+- **Button handling:** Buttons are polled during the playback loop rather than handled through application-level GPIO interrupts.
+- **PSRAM:** The board's 8 MB PSRAM is currently unused.
+
+---
+
+## Future Improvements
+
+Possible improvements for future versions include:
+
+1. **MP3 decoding** – Integrate an audio decoder, such as an ESP audio codec or Helix-based component, to reduce storage requirements for longer playlists.
+2. **Software volume control** – Add digital sample scaling and use long-press actions or additional buttons for volume adjustment.
+3. **Multi-task architecture** – Separate file reading, audio playback, and OLED/button handling into FreeRTOS tasks.
+4. **PSRAM ring buffer** – Use PSRAM to buffer audio data between the file-reader and playback tasks.
+5. **GPIO interrupt handling** – Replace button polling with GPIO interrupts where appropriate.
+6. **SD-card support** – Revisit external storage with a correctly powered and compatible SD-card module.
+7. **Long filename support** – Enable FATFS long-filename support to display complete song titles.
+8. **Shuffle and repeat modes** – Add more playlist controls.
+9. **Resume playback** – Save the last playback position or track using NVS.
+10. **Wireless audio management** – Explore Wi-Fi song uploads or Bluetooth audio output.
+11. **Battery operation** – Add a suitable LiPo battery and charging system, with low-power features such as deep sleep.
+12. **Automated testing and CI** – Add Unity tests and a GitHub Actions workflow for building and running code checks.
+
+These are proposed improvements and are not part of the current implementation.
+
+---
+
+## References
+
+- Espressif Systems. [ESP-IDF Programming Guide](https://docs.espressif.com/projects/esp-idf/) — I2S, I2C master, FAT file system, and partition tables.
+- Espressif Systems. ESP32-S3 Technical Reference Manual and ESP32-S3 Datasheet.
+- Analog Devices (Maxim Integrated). MAX98357A/MAX98357B Datasheet.
+- Solomon Systech. SSD1306 Datasheet.
+- Microsoft / IBM. Multimedia Programming Interface and Data Specifications 1.0 — RIFF/WAVE format.
+- Real Time Engineers Ltd. [FreeRTOS Reference Documentation](https://www.freertos.org/).
+- FFmpeg Project. [FFmpeg Documentation](https://ffmpeg.org/documentation.html).
+- ChaN. [FatFs – Generic FAT Filesystem Module](http://elm-chan.org/fsw/ff/).
+
+---
+
+## Acknowledgments
+
+Special thanks to **Asst. Prof. Paul Rodolf P. Castor, M.Sc.**, our course instructor, for the project guidelines and guidance.
+
+We also acknowledge Espressif Systems for the ESP-IDF framework, documentation, and development examples.
+
+Song files are included for educational and non-commercial demonstration purposes only.
+
+## Authors
+
+- **Ivan Lindel A. Hayahay**
+- **Marie June G. Lomo**
+- **Kate Alexia R. Pansoy**
+udio_Player.md…]()
