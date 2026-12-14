@@ -1,7 +1,10 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <dirent.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -10,10 +13,13 @@
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
 
+#include "esp_vfs_fat.h"
+
 #include "esp_log.h"
 #include "esp_timer.h"
 
-#define BUFFER_FRAMES     512
+// Audio frames read per loop
+#define BUFFER_FRAMES     1024
 
 // I2S amplifier pins (MAX98357A)
 #define I2S_BCLK          GPIO_NUM_15
@@ -25,6 +31,11 @@
 #define OLED_SCL          GPIO_NUM_9
 #define OLED_ADDRESS      0x3C
 
+// Audio files live in the "storage" partition (see partitions.csv)
+#define MOUNT_POINT       "/audio"
+#define PARTITION_LABEL   "storage"
+#define MAX_TRACKS        100
+
 // Button pins (other side of each button goes to GND)
 #define BUTTON_PLAY       GPIO_NUM_4    // Play / Pause
 #define BUTTON_BACK       GPIO_NUM_5    // Back (restart / previous)
@@ -33,36 +44,17 @@
 #define OLED_WIDTH        128
 #define OLED_HEIGHT       64
 
+// BACK after this many seconds restarts the song;
+// BACK before it goes to the previous song.
 #define RESTART_SECONDS   3
 #define DEBOUNCE_US       30000
 
 static const char *TAG = "AUDIO_PLAYER";
 
 
-// ==================================================
-// PLAYLIST (songs built into the firmware)
-// ==================================================
-//
-// Each file must also be listed in EMBED_FILES in main/CMakeLists.txt.
-// File  depends.wav  ->  _binary_depends_wav_start / _end
-
-extern const uint8_t depends_start[] asm("_binary_depends_wav_start");
-extern const uint8_t depends_end[]   asm("_binary_depends_wav_end");
-
-typedef struct {
-    const char *title;      // Shown on the OLED (A-Z, 0-9, space, : . - /)
-    const uint8_t *start;
-    const uint8_t *end;
-} track_t;
-
-static const track_t tracks[] = {
-    { "DEPENDS", depends_start, depends_end },
-};
-
-#define TRACK_COUNT ((int)(sizeof(tracks) / sizeof(tracks[0])))
-
-// ==================================================
-
+// --------------------------------------------------
+// GLOBALS
+// --------------------------------------------------
 
 static i2s_chan_handle_t tx_handle = NULL;
 static bool audio_running = false;
@@ -72,8 +64,13 @@ static i2c_master_bus_handle_t i2c_bus = NULL;
 static i2c_master_dev_handle_t oled_device = NULL;
 
 static uint8_t framebuffer[OLED_WIDTH * OLED_HEIGHT / 8];
-static bool oled_ok = false;
+static bool oled_ok = false;   // false = no screen found, keep playing anyway
 
+static char *track_names[MAX_TRACKS];
+static int track_count = 0;
+
+// Static so they don't overflow the main task stack
+static int16_t mono_buffer[BUFFER_FRAMES];
 static int16_t stereo_buffer[BUFFER_FRAMES * 2];
 
 typedef struct {
@@ -112,62 +109,78 @@ static uint32_t read_u32(const uint8_t *p)
 }
 
 typedef struct {
-    const uint8_t *data;
-    uint32_t total_frames;
+    long data_offset;        // Where the audio starts in the file
+    uint32_t total_frames;   // Number of samples per channel
     uint32_t sample_rate;
-    uint16_t channels;
+    uint16_t channels;       // 1 = mono, 2 = stereo
 } wav_info_t;
 
+// Reads the WAV header from an open file and leaves the file
+// positioned at the start of the audio data.
 // Accepts 16-bit PCM, mono or stereo, 8 kHz to 48 kHz.
-static bool wav_parse(const uint8_t *wav, size_t wav_size, wav_info_t *out)
+static bool wav_open(FILE *file, wav_info_t *out)
 {
-    if (wav_size < 44 ||
-        memcmp(wav, "RIFF", 4) != 0 ||
-        memcmp(wav + 8, "WAVE", 4) != 0) {
+    uint8_t header[12];
+
+    if (fread(header, 1, sizeof(header), file) != sizeof(header) ||
+        memcmp(header, "RIFF", 4) != 0 ||
+        memcmp(header + 8, "WAVE", 4) != 0) {
         ESP_LOGE(TAG, "Not a WAV file");
         return false;
     }
 
-    const uint8_t *data = NULL;
-    uint32_t data_size = 0;
-
+    uint16_t audio_format = 0;
     uint16_t channels = 0;
     uint16_t bits_per_sample = 0;
-    uint16_t audio_format = 0;
     uint32_t sample_rate = 0;
 
-    size_t offset = 12;
+    long data_offset = -1;
+    uint32_t data_size = 0;
 
-    while (offset + 8 <= wav_size) {
-        const uint8_t *chunk = wav + offset;
-        uint32_t chunk_size = read_u32(chunk + 4);
+    while (true) {
+        uint8_t chunk[8];
 
-        if (chunk_size > wav_size - offset - 8) {
-            chunk_size = wav_size - offset - 8;   // clamp bad sizes
-        }
-
-        if (memcmp(chunk, "fmt ", 4) == 0 && chunk_size >= 16) {
-            audio_format    = read_u16(chunk + 8);
-            channels        = read_u16(chunk + 10);
-            sample_rate     = read_u32(chunk + 12);
-            bits_per_sample = read_u16(chunk + 22);
-        }
-
-        if (memcmp(chunk, "data", 4) == 0) {
-            data = chunk + 8;
-            data_size = chunk_size;
-        }
-
-        if (data != NULL && channels != 0) {
+        if (fread(chunk, 1, sizeof(chunk), file) != sizeof(chunk)) {
             break;
         }
 
-        offset += 8 + chunk_size + (chunk_size & 1);
+        uint32_t chunk_size = read_u32(chunk + 4);
+        long body = ftell(file);
+
+        if (memcmp(chunk, "fmt ", 4) == 0) {
+            uint8_t fmt[16];
+
+            if (chunk_size < 16 ||
+                fread(fmt, 1, sizeof(fmt), file) != sizeof(fmt)) {
+                ESP_LOGE(TAG, "Invalid WAV format chunk");
+                return false;
+            }
+
+            audio_format    = read_u16(fmt + 0);
+            channels        = read_u16(fmt + 2);
+            sample_rate     = read_u32(fmt + 4);
+            bits_per_sample = read_u16(fmt + 14);
+
+        } else if (memcmp(chunk, "data", 4) == 0) {
+            data_offset = body;
+            data_size = chunk_size;
+        }
+
+        if (data_offset >= 0 && channels != 0) {
+            break;
+        }
+
+        // Skip to the next chunk (chunks are word-aligned)
+        long next = body + (long)chunk_size + (long)(chunk_size & 1);
+
+        if (next <= body || fseek(file, next, SEEK_SET) != 0) {
+            break;
+        }
     }
 
     bool format_ok = (audio_format == 1 || audio_format == 0xFFFE);
 
-    if (data == NULL ||
+    if (data_offset < 0 ||
         !format_ok ||
         (channels != 1 && channels != 2) ||
         bits_per_sample != 16 ||
@@ -180,10 +193,26 @@ static bool wav_parse(const uint8_t *wav, size_t wav_size, wav_info_t *out)
         return false;
     }
 
-    out->data = data;
+    // Some WAV files have a wrong data size; limit it to the file size
+    if (fseek(file, 0, SEEK_END) == 0) {
+        long file_size = ftell(file);
+
+        if (file_size > data_offset &&
+            data_size > (uint32_t)(file_size - data_offset)) {
+            data_size = (uint32_t)(file_size - data_offset);
+        }
+    }
+
+    if (fseek(file, data_offset, SEEK_SET) != 0) {
+        ESP_LOGE(TAG, "Seek to audio data failed");
+        return false;
+    }
+
+    out->data_offset = data_offset;
     out->channels = channels;
     out->sample_rate = sample_rate;
     out->total_frames = data_size / (2u * channels);
+
     return true;
 }
 
@@ -269,28 +298,9 @@ static esp_err_t oled_data(const uint8_t *data, size_t length)
     return i2c_master_transmit(oled_device, packet, length + 1, 1000);
 }
 
-// Lists every I2C device that answers on SDA/SCL.
-// A working SSD1306 shows up at 0x3C (some at 0x3D).
-static void i2c_scan(void)
-{
-    int found = 0;
-
-    ESP_LOGI(TAG, "I2C scan on SDA=%d SCL=%d ...", OLED_SDA, OLED_SCL);
-
-    for (uint16_t address = 0x08; address < 0x78; address++) {
-        if (i2c_master_probe(i2c_bus, address, 50) == ESP_OK) {
-            ESP_LOGI(TAG, "  I2C device found at 0x%02X", address);
-            found++;
-        }
-    }
-
-    if (found == 0) {
-        ESP_LOGW(TAG, "  No I2C devices found - check OLED power and wires");
-    }
-}
-
 static void oled_init(void)
 {
+    // Prevent "I2C bus already acquired" if called twice
     if (i2c_bus != NULL) {
         return;
     }
@@ -305,8 +315,6 @@ static void oled_init(void)
     };
 
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &i2c_bus));
-
-    i2c_scan();
 
     i2c_device_config_t device_config = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -337,6 +345,7 @@ static void oled_init(void)
         0xAF
     };
 
+    // If the screen doesn't answer, keep going without it
     oled_ok = true;
 
     for (size_t i = 0; i < sizeof(commands); i++) {
@@ -387,6 +396,7 @@ static void oled_text(int x, int y, const char *text)
 
         const char *position = strchr(font_chars, c);
 
+        // Unknown characters (like _ or !) are drawn as a space
         if (position == NULL || c == '\0') {
             x += 6;
             continue;
@@ -414,6 +424,7 @@ static void oled_text(int x, int y, const char *text)
 
 static void oled_update(void)
 {
+    // No screen connected: skip drawing so audio keeps playing smoothly
     if (!oled_ok) {
         return;
     }
@@ -433,7 +444,7 @@ static void oled_update(void)
 
 
 // --------------------------------------------------
-// OLED PLAYER SCREEN
+// OLED SCREENS
 // --------------------------------------------------
 
 static void format_time(uint32_t seconds, char *output)
@@ -443,8 +454,18 @@ static void format_time(uint32_t seconds, char *output)
              (unsigned long)(seconds % 60));
 }
 
+static void draw_message(const char *line1, const char *line2)
+{
+    oled_clear();
+    oled_text(4, 2, "ESP32 AUDIO PLAYER");
+    oled_text(4, 24, line1);
+    oled_text(4, 38, line2);
+    oled_update();
+}
+
 static void draw_player_screen(
     int track_index,
+    const char *title,
     uint32_t position,
     uint32_t total_frames,
     uint32_t sample_rate,
@@ -469,13 +490,14 @@ static void draw_player_screen(
              current_time, total_time);
 
     snprintf(status_text, sizeof(status_text), "%s  %d/%d",
-             status, track_index + 1, TRACK_COUNT);
+             status, track_index + 1, track_count);
 
     oled_text(4, 2, "ESP32 AUDIO PLAYER");
-    oled_text(4, 17, tracks[track_index].title);
+    oled_text(4, 17, title);
     oled_text(4, 32, status_text);
     oled_text(4, 43, time_text);
 
+    // Progress bar border
     for (int x = 0; x < 128; x++) {
         oled_pixel(x, 57, true);
         oled_pixel(x, 63, true);
@@ -486,6 +508,7 @@ static void draw_player_screen(
         oled_pixel(127, y, true);
     }
 
+    // Progress bar fill
     if (total_frames > 0) {
         uint32_t progress = (uint64_t)position * 124 / total_frames;
 
@@ -531,6 +554,7 @@ static void buttons_init(void)
     next_button.last_change = now;
 }
 
+// Returns true once per press (debounced, active LOW).
 static bool button_pressed(button_t *button)
 {
     int raw = gpio_get_level(button->pin);
@@ -561,6 +585,7 @@ static bool button_pressed(button_t *button)
 
 static void audio_init(void)
 {
+    // Prevent "channel already registered" if called twice
     if (tx_handle != NULL) {
         return;
     }
@@ -568,6 +593,7 @@ static void audio_init(void)
     i2s_chan_config_t channel_config =
         I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
 
+    // Bigger DMA buffer so OLED updates don't cause clicks
     channel_config.dma_desc_num = 8;
     channel_config.dma_frame_num = 511;
 
@@ -598,9 +624,10 @@ static void audio_init(void)
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &standard_config));
 
     current_sample_rate = 44100;
-    audio_running = false;
+    audio_running = false;   // Started on the first write
 }
 
+// Stops the I2S output and throws away any queued audio.
 static void audio_stop(void)
 {
     if (audio_running) {
@@ -617,6 +644,7 @@ static void audio_start(void)
     }
 }
 
+// Each song can have its own sample rate.
 static void audio_set_sample_rate(uint32_t sample_rate)
 {
     if (sample_rate == current_sample_rate) {
@@ -637,19 +665,131 @@ static void audio_set_sample_rate(uint32_t sample_rate)
 
 
 // --------------------------------------------------
+// AUDIO PARTITION (FAT in flash, read-only)
+// --------------------------------------------------
+
+static bool storage_mount(void)
+{
+    esp_vfs_fat_mount_config_t mount_config = {
+        .format_if_mount_failed = false,
+        .max_files = 4,
+        .allocation_unit_size = 0
+    };
+
+    esp_err_t result = esp_vfs_fat_spiflash_mount_ro(
+        MOUNT_POINT, PARTITION_LABEL, &mount_config
+    );
+
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Audio partition mount failed: %s",
+                 esp_err_to_name(result));
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Audio partition mounted at %s", MOUNT_POINT);
+    return true;
+}
+
+static bool has_wav_extension(const char *name)
+{
+    size_t length = strlen(name);
+
+    return length > 4 && strcasecmp(name + length - 4, ".wav") == 0;
+}
+
+static int compare_names(const void *a, const void *b)
+{
+    const char *name_a = *(const char *const *)a;
+    const char *name_b = *(const char *const *)b;
+
+    return strcasecmp(name_a, name_b);
+}
+
+// Finds all .wav files in the audio partition.
+static void scan_tracks(void)
+{
+    for (int i = 0; i < track_count; i++) {
+        free(track_names[i]);
+        track_names[i] = NULL;
+    }
+
+    track_count = 0;
+
+    DIR *dir = opendir(MOUNT_POINT);
+
+    if (dir == NULL) {
+        ESP_LOGE(TAG, "Cannot open audio folder");
+        return;
+    }
+
+    struct dirent *entry;
+
+    while ((entry = readdir(dir)) != NULL && track_count < MAX_TRACKS) {
+        ESP_LOGI(TAG, "FLASH: %s%s", entry->d_name,
+                 entry->d_type == DT_DIR ? "  [folder]" : "");
+
+        if (entry->d_type == DT_DIR || entry->d_name[0] == '.') {
+            continue;
+        }
+
+        if (!has_wav_extension(entry->d_name)) {
+            continue;
+        }
+
+        char *copy = strdup(entry->d_name);
+
+        if (copy == NULL) {
+            break;
+        }
+
+        track_names[track_count++] = copy;
+    }
+
+    closedir(dir);
+
+    qsort(track_names, track_count, sizeof(track_names[0]), compare_names);
+
+    ESP_LOGI(TAG, "Found %d WAV file(s)", track_count);
+}
+
+// "ALABANG2.WAV" -> "ALABANG2"
+static void make_title(const char *file_name, char *title, size_t size)
+{
+    size_t length = strlen(file_name);
+
+    if (length > 4) {
+        length -= 4;   // remove ".wav"
+    }
+
+    if (length > size - 1) {
+        length = size - 1;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        char c = file_name[i];
+
+        if (c >= 'a' && c <= 'z') {
+            c -= 32;
+        }
+
+        title[i] = c;
+    }
+
+    title[length] = '\0';
+}
+
+
+// --------------------------------------------------
 // PLAY ONE TRACK
 // --------------------------------------------------
 
-static track_result_t play_track(int index)
+static track_result_t play_file(int index, FILE *file, const char *title)
 {
-    const track_t *track = &tracks[index];
     wav_info_t wav;
 
-    audio_stop();
-
-    if (!wav_parse(track->start, track->end - track->start, &wav)) {
-        ESP_LOGE(TAG, "Skipping track %d (%s)", index + 1, track->title);
-        draw_player_screen(index, 0, 1, 1, "BAD WAV");
+    if (!wav_open(file, &wav)) {
+        ESP_LOGE(TAG, "Skipping %s", track_names[index]);
+        draw_player_screen(index, title, 0, 1, 1, "BAD WAV");
         vTaskDelay(pdMS_TO_TICKS(2000));
         return TRACK_NEXT;
     }
@@ -659,19 +799,22 @@ static track_result_t play_track(int index)
     uint32_t total = wav.total_frames;
     uint32_t rate = wav.sample_rate;
     uint32_t position = 0;
-    size_t frame_bytes = 2u * wav.channels;
 
     bool paused = false;
     int64_t last_display_update = 0;
 
     ESP_LOGI(TAG, "Playing %d/%d: %s (%lu Hz, %s)",
-             index + 1, TRACK_COUNT, track->title,
+             index + 1, track_count, track_names[index],
              (unsigned long)rate,
              wav.channels == 1 ? "mono" : "stereo");
 
-    draw_player_screen(index, position, total, rate, "PLAYING");
+    draw_player_screen(index, title, position, total, rate, "PLAYING");
 
     while (position < total) {
+
+        // ------------------------------------------
+        // PLAY / PAUSE BUTTON
+        // ------------------------------------------
 
         if (button_pressed(&play_button)) {
             paused = !paused;
@@ -682,18 +825,23 @@ static track_result_t play_track(int index)
 
             ESP_LOGI(TAG, "%s", paused ? "Paused" : "Playing");
 
-            draw_player_screen(index, position, total, rate,
+            draw_player_screen(index, title, position, total, rate,
                                paused ? "PAUSED" : "PLAYING");
         }
+
+        // ------------------------------------------
+        // BACK BUTTON: restart song, or previous song
+        // ------------------------------------------
 
         if (button_pressed(&back_button)) {
             if (position > RESTART_SECONDS * rate) {
                 audio_stop();
+                fseek(file, wav.data_offset, SEEK_SET);
                 position = 0;
 
                 ESP_LOGI(TAG, "Restart track");
 
-                draw_player_screen(index, position, total, rate,
+                draw_player_screen(index, title, position, total, rate,
                                    paused ? "PAUSED" : "PLAYING");
             } else {
                 ESP_LOGI(TAG, "Previous track");
@@ -701,15 +849,27 @@ static track_result_t play_track(int index)
             }
         }
 
+        // ------------------------------------------
+        // NEXT BUTTON
+        // ------------------------------------------
+
         if (button_pressed(&next_button)) {
             ESP_LOGI(TAG, "Next track");
             return TRACK_NEXT;
         }
 
+        // ------------------------------------------
+        // WHILE PAUSED: just keep checking buttons
+        // ------------------------------------------
+
         if (paused) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+
+        // ------------------------------------------
+        // READ AUDIO FROM FLASH
+        // ------------------------------------------
 
         uint32_t frames = total - position;
 
@@ -717,17 +877,29 @@ static track_result_t play_track(int index)
             frames = BUFFER_FRAMES;
         }
 
-        const uint8_t *src = wav.data + (size_t)position * frame_bytes;
+        size_t frames_read;
 
         if (wav.channels == 1) {
-            for (uint32_t i = 0; i < frames; i++) {
-                int16_t sample = (int16_t)read_u16(src + i * 2);
-                stereo_buffer[i * 2] = sample;
-                stereo_buffer[i * 2 + 1] = sample;
+            frames_read = fread(mono_buffer, sizeof(int16_t), frames, file);
+
+            // Mono -> same sample on left and right
+            for (size_t i = 0; i < frames_read; i++) {
+                stereo_buffer[i * 2] = mono_buffer[i];
+                stereo_buffer[i * 2 + 1] = mono_buffer[i];
             }
         } else {
-            memcpy(stereo_buffer, src, frames * 4);
+            frames_read = fread(stereo_buffer, 2 * sizeof(int16_t),
+                                frames, file);
         }
+
+        if (frames_read == 0) {
+            ESP_LOGW(TAG, "Could not read more audio from the file");
+            break;
+        }
+
+        // ------------------------------------------
+        // SEND AUDIO TO MAX98357A
+        // ------------------------------------------
 
         audio_start();
 
@@ -736,7 +908,7 @@ static track_result_t play_track(int index)
         esp_err_t result = i2s_channel_write(
             tx_handle,
             stereo_buffer,
-            frames * 2 * sizeof(int16_t),
+            frames_read * 2 * sizeof(int16_t),
             &bytes_written,
             pdMS_TO_TICKS(1000)
         );
@@ -746,18 +918,49 @@ static track_result_t play_track(int index)
             return TRACK_NEXT;
         }
 
-        position += frames;
+        position += frames_read;
+
+        // ------------------------------------------
+        // UPDATE OLED EVERY 500 MS
+        // ------------------------------------------
 
         int64_t now = esp_timer_get_time();
 
         if (now - last_display_update >= 500000) {
-            draw_player_screen(index, position, total, rate, "PLAYING");
+            draw_player_screen(index, title, position, total, rate,
+                               "PLAYING");
             last_display_update = now;
         }
     }
 
     ESP_LOGI(TAG, "Track finished");
     return TRACK_FINISHED;
+}
+
+static track_result_t play_track(int index)
+{
+    char path[300];
+    char title[40];
+
+    make_title(track_names[index], title, sizeof(title));
+    snprintf(path, sizeof(path), "%s/%s", MOUNT_POINT, track_names[index]);
+
+    // Clear any audio left from the previous song
+    audio_stop();
+
+    FILE *file = fopen(path, "rb");
+
+    if (file == NULL) {
+        ESP_LOGE(TAG, "Cannot open %s", path);
+        draw_player_screen(index, title, 0, 1, 1, "CANT OPEN");
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        return TRACK_NEXT;
+    }
+
+    track_result_t result = play_file(index, file, title);
+
+    fclose(file);
+    return result;
 }
 
 
@@ -771,17 +974,37 @@ void app_main(void)
     buttons_init();
     audio_init();
 
-    ESP_LOGI(TAG, "Playlist has %d track(s)", TRACK_COUNT);
+    draw_message("LOADING SONGS", "");
+
+    if (!storage_mount()) {
+        draw_message("NO AUDIO", "PARTITION");
+
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    scan_tracks();
+
+    if (track_count == 0) {
+        draw_message("NO WAV FILES", "IN FLASH");
+
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
 
     int current = 0;
 
+    // Play forever: auto-advance and loop the playlist
     while (true) {
         track_result_t result = play_track(current);
 
         if (result == TRACK_PREVIOUS) {
-            current = (current - 1 + TRACK_COUNT) % TRACK_COUNT;
+            current = (current - 1 + track_count) % track_count;
         } else {
-            current = (current + 1) % TRACK_COUNT;
+            // TRACK_NEXT or TRACK_FINISHED
+            current = (current + 1) % track_count;
         }
     }
 }
