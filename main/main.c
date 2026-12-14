@@ -40,6 +40,13 @@
 #define BUTTON_PLAY       GPIO_NUM_4    // Play / Pause
 #define BUTTON_BACK       GPIO_NUM_5    // Back (restart / previous)
 #define BUTTON_NEXT       GPIO_NUM_6    // Next
+#define BUTTON_VOL_DOWN   GPIO_NUM_7    // Volume -
+#define BUTTON_VOL_UP     GPIO_NUM_18   // Volume +
+#define BUTTON_MUTE       GPIO_NUM_10   // Mute / Unmute
+
+// Volume: 0 (silent) to 10 (full). Starts at VOLUME_DEFAULT.
+#define VOLUME_MAX        10
+#define VOLUME_DEFAULT    6
 
 #define OLED_WIDTH        128
 #define OLED_HEIGHT       64
@@ -83,6 +90,19 @@ typedef struct {
 static button_t play_button = {BUTTON_PLAY, 1, 1, 0};
 static button_t back_button = {BUTTON_BACK, 1, 1, 0};
 static button_t next_button = {BUTTON_NEXT, 1, 1, 0};
+static button_t vol_down_button = {BUTTON_VOL_DOWN, 1, 1, 0};
+static button_t vol_up_button   = {BUTTON_VOL_UP,   1, 1, 0};
+static button_t mute_button     = {BUTTON_MUTE,     1, 1, 0};
+
+// Gain for each volume level, out of 256 (256 = original loudness).
+// The steps grow bigger at the top because our ears hear loudness
+// on a log scale, so each press sounds like a similar change.
+static const int32_t volume_gain[VOLUME_MAX + 1] = {
+    0, 3, 6, 11, 19, 32, 51, 80, 120, 180, 256
+};
+
+static int volume = VOLUME_DEFAULT;
+static bool muted = false;
 
 typedef enum {
     TRACK_FINISHED,
@@ -497,6 +517,17 @@ static void draw_player_screen(
     oled_text(4, 32, status_text);
     oled_text(4, 43, time_text);
 
+    // Volume on the right of the time line: "VOL 6" or "MUTE"
+    char volume_text[16];
+
+    if (muted) {
+        snprintf(volume_text, sizeof(volume_text), "MUTE");
+    } else {
+        snprintf(volume_text, sizeof(volume_text), "VOL %d", volume);
+    }
+
+    oled_text(88, 43, volume_text);
+
     // Progress bar border
     for (int x = 0; x < 128; x++) {
         oled_pixel(x, 57, true);
@@ -537,7 +568,10 @@ static void buttons_init(void)
         .pin_bit_mask =
             (1ULL << BUTTON_PLAY) |
             (1ULL << BUTTON_BACK) |
-            (1ULL << BUTTON_NEXT),
+            (1ULL << BUTTON_NEXT) |
+            (1ULL << BUTTON_VOL_DOWN) |
+            (1ULL << BUTTON_VOL_UP) |
+            (1ULL << BUTTON_MUTE),
 
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
@@ -552,6 +586,9 @@ static void buttons_init(void)
     play_button.last_change = now;
     back_button.last_change = now;
     next_button.last_change = now;
+    vol_down_button.last_change = now;
+    vol_up_button.last_change = now;
+    mute_button.last_change = now;
 }
 
 // Returns true once per press (debounced, active LOW).
@@ -576,6 +613,63 @@ static bool button_pressed(button_t *button)
     }
 
     return false;
+}
+
+
+// --------------------------------------------------
+// VOLUME AND MUTE
+// --------------------------------------------------
+
+// Checks the VOL-, VOL+ and MUTE buttons.
+// Returns true if the volume or mute changed (so the screen can update).
+static bool volume_buttons_check(void)
+{
+    bool changed = false;
+
+    if (button_pressed(&mute_button)) {
+        muted = !muted;
+        changed = true;
+        ESP_LOGI(TAG, "%s", muted ? "Muted" : "Unmuted");
+    }
+
+    if (button_pressed(&vol_up_button)) {
+        muted = false;               // Volume up also unmutes
+
+        if (volume < VOLUME_MAX) {
+            volume++;
+        }
+
+        changed = true;
+        ESP_LOGI(TAG, "Volume %d/%d", volume, VOLUME_MAX);
+    }
+
+    if (button_pressed(&vol_down_button)) {
+        muted = false;               // Volume down also unmutes
+
+        if (volume > 0) {
+            volume--;
+        }
+
+        changed = true;
+        ESP_LOGI(TAG, "Volume %d/%d", volume, VOLUME_MAX);
+    }
+
+    return changed;
+}
+
+// Software volume: multiply every sample by the gain, then divide by 256.
+// Mute uses gain 0, so the song keeps playing but silently.
+static void apply_volume(int16_t *samples, size_t count)
+{
+    int32_t gain = muted ? 0 : volume_gain[volume];
+
+    if (gain == 256) {
+        return;                      // Full volume: nothing to change
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        samples[i] = (int16_t)(((int32_t)samples[i] * gain) / 256);
+    }
 }
 
 
@@ -859,6 +953,15 @@ static track_result_t play_file(int index, FILE *file, const char *title)
         }
 
         // ------------------------------------------
+        // VOLUME -, VOLUME +, MUTE BUTTONS
+        // ------------------------------------------
+
+        if (volume_buttons_check()) {
+            draw_player_screen(index, title, position, total, rate,
+                               paused ? "PAUSED" : "PLAYING");
+        }
+
+        // ------------------------------------------
         // WHILE PAUSED: just keep checking buttons
         // ------------------------------------------
 
@@ -896,6 +999,9 @@ static track_result_t play_file(int index, FILE *file, const char *title)
             ESP_LOGW(TAG, "Could not read more audio from the file");
             break;
         }
+
+        // Make it quieter (or silent if muted) before sending it out
+        apply_volume(stereo_buffer, frames_read * 2);
 
         // ------------------------------------------
         // SEND AUDIO TO MAX98357A
